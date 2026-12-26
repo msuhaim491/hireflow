@@ -34,6 +34,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import "./style.css";
+import { AuthRoot, Settings } from "./auth-ui.jsx";
 const stages = [
   "Applied",
   "Screening",
@@ -51,6 +52,7 @@ const navigation = {
   Notifications: Bell,
   "Open roles": BriefcaseBusiness,
   "My applications": PanelsTopLeft,
+  Settings: SlidersHorizontal,
 };
 const board = new URLSearchParams(location.search).get("board") || "";
 const params = "?board=" + encodeURIComponent(board);
@@ -193,9 +195,15 @@ function Dialog({ title, close, children }) {
     </dialog>
   );
 }
-function App() {
+function App({ session, config }) {
   const [data, D] = useState(),
-    [page, P] = useState(board ? "Open roles" : "Overview"),
+    [page, P] = useState(
+      board
+        ? "Open roles"
+        : session && location.search.includes("settings=integrations")
+          ? "Settings"
+          : "Overview",
+    ),
     [modal, M] = useState(""),
     [q, Q] = useState(""),
     [filter, F] = useState(""),
@@ -205,7 +213,7 @@ function App() {
     [msg, B] = useState(""),
     [err, E] = useState(""),
     [busy, W] = useState(false),
-    [seen, S] = useState(+localStorage["seen" + board] || 0);
+    [seen, S] = useState(0);
   const candidate = Boolean(
     board ||
     ["Open roles", "My applications"].includes(page) ||
@@ -213,19 +221,26 @@ function App() {
   );
   const url = "/api" + params + "&view=" + (candidate ? "candidate" : "owner");
   const channel = useRef(),
-    token = useRef(0);
+    token = useRef(0),
+    writing = useRef(false),
+    submitting = useRef(false);
+  const seenKey = data
+    ? "hireflow-seen:" +
+      data.key +
+      ":" +
+      (data.recruiter ? "recruiter" : "candidate")
+    : "";
+  useEffect(() => {
+    S(seenKey ? Number(localStorage.getItem(seenKey)) || 0 : 0);
+  }, [seenKey]);
   function go(p) {
-    if (busy) return;
-    if (
-      ["Open roles", "Overview"].includes(p) &&
-      candidate !== (p === "Open roles")
-    )
+    if (writing.current) return;
+    const nextCandidate = Boolean(board || ["Open roles", "My applications"].includes(p) ||
+      (p === "Notifications" && candidate));
+    if (candidate !== nextCandidate) {
       ++token.current;
-    if (
-      ["Open roles", "Overview"].includes(p) &&
-      candidate !== (p === "Open roles")
-    )
       D(null);
+    }
     P(p);
     U(false);
     Q("");
@@ -236,11 +251,13 @@ function App() {
     M("");
     E("");
   }
-  async function load(body) {
+  async function load(body, recovery = false) {
+    if (!body && writing.current && !recovery) return;
     const n = ++token.current;
     try {
       const r = await fetch(
-        url + (!body && data ? "&rev=" + data.rev : ""),
+        url +
+          (!body && data ? "&rev=" + data.rev + "&scope=" + data.scope : ""),
         body
           ? {
               method: "POST",
@@ -263,16 +280,21 @@ function App() {
     } catch (e) {
       if (n === token.current) {
         E(e.message);
-        if (body) load();
+        if (body) load(undefined, true);
       }
     } finally {
-      if (body) W(false);
+      if (body) {
+        writing.current = false;
+        W(false);
+      }
     }
   }
   function save(body) {
+    if (writing.current || !data) return;
+    writing.current = true;
     W(true);
     E("");
-    load(body);
+    return load(body);
   }
   useEffect(() => {
     const c = (channel.current = new BroadcastChannel("hireflow"));
@@ -308,12 +330,21 @@ function App() {
     function key(e) {
       if ((e.ctrlKey || e.metaKey) && e.key === "k") {
         e.preventDefault();
-        M("Search");
+        if (!writing.current) M("Search");
       }
     }
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, []);
+  useEffect(() => {
+    if (
+      data &&
+      /^[a-f0-9]{24}$/.test(modal) &&
+      !data.people.some((p) => p.id === modal) &&
+      !data.jobs.some((j) => j.id === modal)
+    )
+      M("");
+  }, [data, modal]);
   const brand = (
     <strong className="brand">
       <span>
@@ -332,7 +363,7 @@ function App() {
         {err && <button onClick={() => location.reload()}>Retry</button>}
       </center>
     );
-  const { people, jobs, events } = data;
+  const { people, jobs, events, canWrite } = data;
   const active = jobs.filter((j) => j.open),
     slots = people
       .filter((a) => a.slot > Date.now())
@@ -355,9 +386,11 @@ function App() {
     job = jobs.find((j) => j.id === modal);
   const unread = events.filter((a) => a.time > seen).length;
   const notify = () => {
+    if (writing.current) return;
     go("Notifications");
-    localStorage["seen" + board] = Date.now();
-    S(Date.now());
+    const latest = Math.max(0, ...events.map((a) => a.time));
+    localStorage.setItem(seenKey, String(latest));
+    S(latest);
   };
   const series = (arr, n = days) =>
     Array.from({ length: n }, (_, i) => {
@@ -462,32 +495,43 @@ function App() {
   );
   async function submit(e) {
     e.preventDefault();
+    if (submitting.current || writing.current) return;
+    submitting.current = true;
     const fields = Object.fromEntries(new FormData(e.target));
-    if (job) {
-      const file = fields.file;
-      if (file.size > 1048576) return E("Maximum PDF size is 1 MB.");
-      let pdf = "";
-      if (file.size) {
-        pdf = await new Promise((resolve) => {
-          const r = new FileReader();
-          r.onload = () => resolve(r.result.split(",")[1]);
-          r.readAsDataURL(file);
+    try {
+      if (job) {
+        const file = fields.file;
+        if (file.size > 1048576) return E("Maximum PDF size is 1 MB.");
+        let pdf = "";
+        if (file.size) {
+          pdf = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(r.result.split(",")[1]);
+            r.onerror = r.onabort = () =>
+              reject(Error("Unable to read the PDF. Select it again."));
+            r.readAsDataURL(file);
+          });
+        }
+        await save({
+          action: "apply",
+          job: job.id,
+          name: fields.name,
+          email: fields.email,
+          pdf,
+          notifyEmail: fields.notifyEmail === "on",
         });
-      }
-      save({
-        action: "apply",
-        job: job.id,
-        name: fields.name,
-        email: fields.email,
-        pdf,
-      });
-    } else if (person)
-      save({
-        action: "schedule",
-        person: person.id,
-        slot: new Date(fields.slot).getTime(),
-      });
-    else save({ action: "post", ...fields });
+      } else if (person)
+        await save({
+          action: "schedule",
+          person: person.id,
+          slot: new Date(fields.slot).getTime(),
+        });
+      else await save({ action: "post", ...fields });
+    } catch (error) {
+      E(error.message || "Unable to submit the form.");
+    } finally {
+      submitting.current = false;
+    }
   }
   const submitButton = (label) => (
     <button disabled={busy} className="primary">
@@ -497,7 +541,12 @@ function App() {
   const field = (label, name, type = "text") => (
     <label>
       {label}
-      <input name={name} type={type} required maxLength="80" />
+      <input
+        name={name}
+        type={type}
+        required
+        maxLength={type === "email" ? 150 : 80}
+      />
     </label>
   );
   return (
@@ -510,7 +559,7 @@ function App() {
             <Building2 />
           </span>
           <span>
-            <b>Forma Studio</b>
+            <b>{data.workspaceName}</b>
             <small>{candidate ? "Candidate" : "Recruiter"} workspace</small>
           </span>
           <ChevronsUpDown />
@@ -525,6 +574,7 @@ function App() {
               "Pipeline",
               "Interviews",
               "Notifications",
+              ...(session ? ["Settings"] : []),
             ]
         ).map((p) => {
           let I = navigation[p];
@@ -559,8 +609,14 @@ function App() {
           <button className="user" onClick={() => M("Workspace")}>
             <Avatar name={candidate ? "Guest User" : "Suhaim M"} />
             <span>
-              <b>{candidate ? "Guest" : "Suhaim"}</b>
-              <small>{candidate ? "Candidate" : "Hiring manager"}</small>
+              <b>{candidate ? "Guest" : session ? session.email : "Suhaim"}</b>
+              <small>
+                {candidate
+                  ? "Candidate"
+                  : session
+                    ? session.role
+                    : "Hiring manager"}
+              </small>
             </span>
             <ChevronsUpDown />
           </button>
@@ -599,22 +655,24 @@ function App() {
               <p>
                 {
                   {
-                    Overview:
-                      "Welcome back, Suhaim. Here’s your hiring activity.",
+                    Overview: session
+                      ? "Here is your hiring activity."
+                      : "Welcome back, Suhaim. Here’s your hiring activity.",
                     Jobs: "Manage openings and share your careers page.",
                     Candidates: "Review applicants and update their stage.",
                     Pipeline: "Drag a card or open it to change stage.",
                     Interviews: "Upcoming interviews in your local time.",
                     Notifications: "Latest activity in this workspace.",
-                    "Open roles": "Explore opportunities at Forma Studio.",
+                    "Open roles":
+                      "Explore opportunities at " + data.workspaceName + ".",
                     "My applications":
                       "Track your applications in this browser.",
                   }[page]
                 }
               </p>
             </div>
-            {["Overview", "Jobs"].includes(page) && post}
-            {page === "Interviews" && (
+            {canWrite && ["Overview", "Jobs"].includes(page) && post}
+            {canWrite && page === "Interviews" && (
               <button className="primary" onClick={() => go("Candidates")}>
                 Select candidate
               </button>
@@ -786,7 +844,7 @@ function App() {
                     {group.map((a) => (
                       <button
                         key={a.id}
-                        draggable
+                        draggable={canWrite}
                         onDragStart={(e) =>
                           e.dataTransfer.setData("text/plain", a.id)
                         }
@@ -855,6 +913,9 @@ function App() {
                 : empty}
             </article>
           )}
+          {page === "Settings" && session && (
+            <Settings user={session} config={config} />
+          )}
         </section>
       </main>
       {modal && (
@@ -864,12 +925,27 @@ function App() {
         >
           {modal === "Workspace" && (
             <>
-              <h3>Forma Studio · Portfolio demo</h3>
-              <p>
-                This browser holds your access for 30 days. Use fictional data
-                only. Clearing cookies loses access. A shared board lets
-                applicants track their own progress.
-              </p>
+              {session && !candidate ? (
+                <>
+                  <p>
+                    Signed in as {session.email} · {session.role}
+                  </p>
+                  <button className="primary" onClick={() => go("Settings")}>
+                    Workspace settings
+                  </button>
+                </>
+              ) : config.demo ? (
+                <>
+                  <h3>Forma Studio · Portfolio demo</h3>
+                  <p>
+                    This browser holds your access for 30 days. Use fictional
+                    data only. Clearing cookies loses access. A shared board
+                    lets applicants track their own progress.
+                  </p>
+                </>
+              ) : (
+                <p>Application access is saved in this browser. Clearing cookies removes access to your applications.</p>
+              )}
               {!board && (
                 <button
                   className="primary"
@@ -900,9 +976,7 @@ function App() {
           )}
           {modal === "Share careers page" && (
             <>
-              <p>
-                Share this link with demo applicants. Use fictional data only.
-              </p>
+              <p>Share this link with applicants to view open roles.</p>
               <input readOnly value={link} onFocus={(e) => e.target.select()} />
               <button
                 className="primary"
@@ -959,11 +1033,16 @@ function App() {
                   <form onSubmit={submit}>
                     <h3>Apply for this role</h3>
                     <small>
-                      Portfolio demo. Use fictional details and a sample CV
-                      only. Your application is shared with this board’s owner.
+                      Your application is shared with the hiring team.
                     </small>
                     {field("Full name", "name")}
                     {field("Email", "email", "email")}
+                    {!config.demo && config.email && (
+                      <label>
+                        <input type="checkbox" name="notifyEmail" />
+                        Email me about application updates
+                      </label>
+                    )}
                     <label>
                       CV · PDF up to 1 MB (optional)
                       <input type="file" accept=".pdf" name="file" />
@@ -971,7 +1050,7 @@ function App() {
                     {submitButton("Submit application")}
                   </form>
                 )
-              ) : (
+              ) : canWrite ? (
                 <div className="tools">
                   <button
                     className="primary"
@@ -990,7 +1069,7 @@ function App() {
                     {job.open ? "Close" : "Reopen"} job
                   </button>
                 </div>
-              )}
+              ) : null}
             </>
           )}
           {person && (
@@ -1011,7 +1090,7 @@ function App() {
                   time)
                 </p>
               )}
-              {!candidate && (
+              {!candidate && canWrite && (
                 <>
                   <label>
                     Move to stage
@@ -1067,4 +1146,6 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(
+  <AuthRoot>{(props) => <App {...props} />}</AuthRoot>,
+);

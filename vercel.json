@@ -1,8 +1,9 @@
 {
   "functions": {
-    "api/index.js": {
+    "api/**/*.js": {
       "includeFiles": "node_modules/@electric-sql/pglite/dist/**",
-      "maxDuration": 60
+      "maxDuration": 300
     }
-  }
+  },
+  "crons": [{ "path": "/api/auth/worker", "schedule": "*/10 * * * *" }]
 }

@@ -1,4 +1,5 @@
 process.env.NODE_ENV = "test";
+process.env.HIREFLOW_DEMO_MODE = "true";
 delete process.env.DATABASE_URL;
 delete process.env.VERCEL;
 const { test, after } = require("node:test"),
@@ -100,4 +101,53 @@ test("cancel and close", async () => {
   assert.equal(data.people.find((a) => a.id === person).slot, 0);
   data = await owner("", { action: "toggle", job, rev: data.rev });
   await other(board, { ...apply, job, rev: data.rev }, 400);
+});
+
+test("revision checks include the visibility scope", async () => {
+  const recruiter = client();
+  const visitor = client();
+  const initial = await recruiter();
+  const shared = "?board=" + initial.key;
+  const publicView = await visitor(
+    shared + "&rev=" + initial.rev + "&scope=" + initial.scope,
+  );
+  assert.equal(publicView.recruiter, false);
+  assert.equal(publicView.people.length, 0);
+  assert.notEqual(publicView.scope, initial.scope);
+  assert.deepEqual(
+    await visitor(
+      shared + "&rev=" + publicView.rev + "&scope=" + publicView.scope,
+    ),
+    { unchanged: true },
+  );
+  const candidateView = await recruiter(
+    "?view=candidate&rev=" + initial.rev + "&scope=" + initial.scope,
+  );
+  assert.equal(candidateView.recruiter, false);
+  assert.equal(candidateView.people.length, 0);
+});
+
+test("concurrent changes cannot overwrite one another", async () => {
+  const recruiter = client();
+  const initial = await recruiter();
+  const url = "http://127.0.0.1:" + server.address().port + "/api";
+  // Use the same browser cookie for both writes.
+  const first = await fetch(url);
+  const cookie = first.headers.get("set-cookie").split(";")[0];
+  const snapshot = await first.json();
+  const post = (job) =>
+    fetch(url, {
+      method: "POST",
+      headers: {
+        cookie,
+        "Content-Type": "application/json",
+        "x-hireflow": "1",
+      },
+      body: JSON.stringify({ action: "toggle", job, rev: snapshot.rev }),
+    });
+  const responses = await Promise.all(
+    snapshot.jobs.slice(0, 2).map((j) => post(j.id)),
+  );
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(initial.recruiter, true);
 });
