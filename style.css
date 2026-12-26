@@ -886,3 +886,35 @@ form .primary {
     transition: none !important;
   }
 }
+
+.authbox {
+  display: block;
+  width: min(420px, 92vw);
+  margin: 12vh auto;
+  padding: 28px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  text-align: left;
+}
+.authbox .primary,
+.authbox .outline {
+  margin-top: 16px;
+}
+.settings {
+  display: grid;
+  gap: 16px;
+  max-width: 820px;
+}
+.settings .card {
+  padding: 22px;
+  overflow-wrap: anywhere;
+}
+.settings .card > * + * {
+  margin-top: 12px;
+}
+input[type="checkbox"] {
+  display: inline-block;
+  width: auto;
+  margin-right: 7px;
+}
